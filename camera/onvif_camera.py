@@ -406,7 +406,7 @@ def _to_http_url(url):
 async def _fetch_snapshot(uri, user, pwd, preferred=None, timeout=DEFAULT_SNAPSHOT_TIMEOUT_SECONDS):
     """用 httpx 拉取快照图片字节流，返回 ``(图片数据, 认证方式)``。
 
-    认证方式按 ``preferred``（上次成功的方式）→ digest → basic → 匿名 依次尝试。
+    认证方式按 ``preferred``→ digest → basic → 匿名 依次尝试。
     实测部分摄像机生成一张快照本身就要数秒，因此缓存上次成功的认证方式，
     避免每次抓图都把整条回退链走一遍而撞上整体超时。
     """

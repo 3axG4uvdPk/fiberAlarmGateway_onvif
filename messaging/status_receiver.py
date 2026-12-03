@@ -186,7 +186,9 @@ class SolarReceiver(threading.Thread):
 
     def _on_message(self, ch, method, props, body):
         try:
+            # logger.info(f"收到电池信息JSON: {body.decode('utf-8', errors='replace')}")
             data = json.loads(body)
+            # logger.info("收到电池信息JSON: %s", data)
             battery_val = data.get("battery_percentage")
             battery_status = data.get("battery_status")
             if battery_val is not None:

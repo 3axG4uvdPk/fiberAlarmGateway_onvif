@@ -175,9 +175,7 @@ class UploadWorker(threading.Thread):
                     f"{dropped.get('object_name', 'unknown')}"
                 )
             self._pending_tasks.append(task)
-            logger.info(
-                f"上传失败任务已加入等待队列，当前待重试: {len(self._pending_tasks)} 个任务。"
-            )
+            logger.info(f"上传失败任务已加入等待队列，当前待重试: {len(self._pending_tasks)} 个任务。")
 
     def _bounded_put(self, target_queue, task, queue_name):
         """有界入队：队列达到上限时丢弃最旧任务，避免任务无界积压导致内存只涨不降。

@@ -9,12 +9,19 @@ import os
 import threading
 import time
 import logging
+import urllib3
 from minio import Minio
 
 logger = logging.getLogger("alarm_app.minio")
 
 
 class MinioManager:
+    # 连接阶段使用的短超时（秒）。MinIO SDK 默认连接超时为 300 秒且重试 5 次，
+    # 当目标主机不可达时单次尝试就会阻塞数分钟，会拖死启动流程与上传线程。
+    DEFAULT_CONNECT_TIMEOUT = 5
+    # 单次连接尝试的 urllib3 重试次数，失败后由后台重连线程按固定间隔再试
+    CONNECT_RETRIES = 1
+
     def __init__(self, config):
         self.client = None
         self._http_client = None  # 保存 PoolManager 引用，用于连接泄漏防护
@@ -24,6 +31,9 @@ class MinioManager:
         self.config = config.get('minio')
         self.path_prefix = config.get('minio', {}).get('path_prefix', '').strip('/')
         self.lock = threading.Lock()
+        # 连接尝试互斥锁：同一时刻只允许一个线程真正发起网络连接，
+        # 其余线程立即返回，避免网络异常时多个线程排队阻塞。
+        self._connect_lock = threading.Lock()
 
         # 重连回调列表：MinIO 恢复连接后通知所有注册的回调
         self._reconnect_callbacks = []
@@ -33,7 +43,8 @@ class MinioManager:
             logger.error("配置文件中缺少 'minio' 配置节！MinIO功能将禁用。")
             return
 
-        self.try_connect()
+        # 注意：此处不再同步调用 try_connect()。首次连接由后台重连线程完成，
+        # 确保 MinIO 不可达时不会阻塞程序启动及其它服务的运行。
         self.start_reconnect_thread()
 
     def build_object_name(self, date_folder, base_filename):
@@ -58,6 +69,15 @@ class MinioManager:
             except Exception as exc:
                 logger.error(f"执行重连回调时出错: {exc}")
 
+    def _release_http_client(self):
+        """关闭并丢弃当前的连接池，防止 socket 泄漏（调用方需持有 self.lock）。"""
+        if self._http_client is not None:
+            try:
+                self._http_client.clear()
+            except Exception:
+                pass
+            self._http_client = None
+
     def _mark_unavailable(self):
         """将 MinIO 标记为不可用，并立即关闭所有连接以防止 socket 泄漏。
 
@@ -68,68 +88,91 @@ class MinioManager:
         with self.lock:
             self.is_available = False
             self.client = None
-            if self._http_client is not None:
-                try:
-                    self._http_client.clear()
-                except Exception:
-                    pass
-                self._http_client = None
+            self._release_http_client()
+
+    def _create_http_client(self, read_timeout):
+        """创建带短连接超时的 HTTP 连接池，避免目标主机不可达时长时间阻塞。"""
+        connect_timeout = self.config.get(
+            'connect_timeout', self.DEFAULT_CONNECT_TIMEOUT
+        )
+        return urllib3.PoolManager(
+            timeout=urllib3.Timeout(connect=connect_timeout, read=read_timeout),
+            maxsize=10,
+            retries=urllib3.Retry(
+                total=self.CONNECT_RETRIES,
+                backoff_factor=0.2,
+                status_forcelist=[500, 502, 503, 504],
+            ),
+        )
 
     def try_connect(self, timeout_seconds=300):
         """尝试连接到 MinIO 并验证 bucket。连接成功时触发所有注册的重连回调。
-        
+
         Args:
             timeout_seconds: 读取超时时间（秒），默认300秒。大文件上传需要更长超时。
-        
-        注意：回调在锁外触发，避免回调内再次调用 try_connect 导致死锁。
-        """
-        should_fire_callbacks = False
-        with self.lock:
-            if self.is_available:
-                return True
+                            连接超时由配置项 minio.connect_timeout 控制，默认 5 秒。
 
-            # 关闭旧的连接，防止 socket 连接泄漏
-            self.client = None
-            if self._http_client is not None:
-                try:
-                    self._http_client.clear()
-                except Exception:
-                    pass
-                self._http_client = None
+        说明：
+            - 仅允许一个线程真正发起连接尝试；其它线程立即返回 False，
+              由后台重连线程在连接恢复后通过回调重试任务。
+            - 回调在锁外触发，避免回调内再次调用 try_connect 导致死锁。
+        """
+        if self.is_available:
+            return True
+
+        if not self._connect_lock.acquire(blocking=False):
+            logger.debug("已有线程正在连接 MinIO，跳过本次尝试。")
+            return False
+
+        try:
+            with self.lock:
+                if self.is_available:
+                    return True
+                # 关闭旧的连接，防止 socket 连接泄漏
+                self.client = None
+                self._release_http_client()
 
             logger.info("正在尝试连接到 MinIO...")
+            http_client = None
             try:
+                http_client = self._create_http_client(timeout_seconds)
                 client = Minio(
                     endpoint=self.config['endpoint'],
                     access_key=self.config['access_key'],
                     secret_key=self.config['secret_key'],
                     secure=self.config.get('secure', False),
+                    http_client=http_client,
                 )
 
                 bucket_name = self.config['bucket_name']
                 found = client.bucket_exists(bucket_name)
                 if not found:
                     raise ValueError(f"MinIO bucket '{bucket_name}' does not exist.")
-
-                self.client = client
-                self._http_client = None  # 默认客户端，由 SDK 自行管理连接池
-                self.bucket_name = bucket_name
-                self.base_url = f"http://{self.config['endpoint']}/{self.bucket_name}"
-                self.is_available = True
-                should_fire_callbacks = True
-                logger.info(f"成功连接到 MinIO，并确认存储桶 '{self.bucket_name}' 存在。")
-
             except Exception as exc:
                 logger.error(f"MinIO 连接尝试失败: {exc}")
-                self.is_available = False
-                self.client = None
+                if http_client is not None:
+                    try:
+                        http_client.clear()
+                    except Exception:
+                        pass
+                with self.lock:
+                    self.is_available = False
+                    self.client = None
+                    self._http_client = None
                 return False
 
-        # 在锁外触发回调，避免回调内再次调用 try_connect 导致死锁
-        if should_fire_callbacks:
-            logger.info("MinIO 连接已恢复，将重试所有待处理的上传任务...")
-            self._fire_reconnect_callbacks()
+            with self.lock:
+                self.client = client
+                self._http_client = http_client
+                self.bucket_name = bucket_name
+                self.base_url = f"http://{self.config['endpoint']}/{bucket_name}"
+                self.is_available = True
+        finally:
+            self._connect_lock.release()
 
+        logger.info(f"成功连接到 MinIO，并确认存储桶 '{bucket_name}' 存在。")
+        logger.info("MinIO 连接已恢复，将重试所有待处理的上传任务...")
+        self._fire_reconnect_callbacks()
         return True
 
     def start_reconnect_thread(self):
@@ -139,10 +182,13 @@ class MinioManager:
         logger.info("MinIO 后台自动重连线程已启动。")
 
     def _reconnect_loop(self):
-        """重连循环，每 10 秒尝试一次。"""
+        """重连循环：启动后立即尝试一次，此后每 10 秒尝试一次。"""
         reconnect_interval = 10
+        first_attempt = True
         while True:
-            time.sleep(reconnect_interval)
+            if not first_attempt:
+                time.sleep(reconnect_interval)
+            first_attempt = False
             if self.is_available:
                 continue
             logger.info("后台线程检测到 MinIO 不可用，正在尝试重连...")
