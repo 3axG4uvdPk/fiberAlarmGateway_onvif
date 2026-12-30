@@ -21,7 +21,6 @@ import queue
 import shlex
 import shutil
 import threading
-import collections
 import concurrent.futures
 import contextlib
 import subprocess
@@ -54,8 +53,10 @@ DEFAULT_VIDEO_DOWNLOAD_TIMEOUT_SECONDS = 30
 RTSP_DEFAULT_PORT = 554
 # 宇视/海康的时间参数按 UTC 解析（本地时间 - 8 小时），大华按本地时间解析（原样填）。
 UTC_OFFSET_HOURS = 8
-# RTSP socket 超时（微秒，5 秒）。新版 ffmpeg 用 -timeout，旧版用 -stimeout。
+# RTSP socket 超时（微秒，5 秒）。新版 ffmpeg 用 -timeout，旧版/图灵盒子用 -stimeout，
+# 由相机配置 video_download_timeout_option 指定，未配置时默认使用 -timeout。
 RTSP_SOCKET_TIMEOUT_MICROSECONDS = '5000000'
+RTSP_TIMEOUT_OPTION_DEFAULT = '-timeout'
 # ffmpeg 单次拉流超时：未配置 video_download_timeout 时按 时长*4、下限 60 秒计算
 FFMPEG_TIMEOUT_MULTIPLIER = 4
 MIN_FFMPEG_TIMEOUT_SECONDS = 60
@@ -236,6 +237,28 @@ def _ffmpeg_executable():
     return resolve_ffmpeg_path()
 
 
+def resolve_rtsp_timeout_option(cam_cfg):
+    """从相机配置解析 RTSP socket 超时参数名（``-timeout`` 或 ``-stimeout``）。
+
+    不同 ffmpeg 版本支持的参数名不同：新版为 ``-timeout``，旧版/图灵盒子为
+    ``-stimeout``。配置项 ``video_download_timeout_option`` 可写成
+    ``-timeout`` / ``timeout`` / ``-stimeout`` / ``stimeout``；
+    配置缺失或取值非法时默认使用 ``-timeout``。
+    """
+    raw = (cam_cfg or {}).get('video_download_timeout_option')
+    if raw in (None, ''):
+        return RTSP_TIMEOUT_OPTION_DEFAULT
+    text = str(raw).strip().lower()
+    if text in ('-stimeout', 'stimeout'):
+        return '-stimeout'
+    if text in ('-timeout', 'timeout'):
+        return '-timeout'
+    logger.warning(
+        f"无效的 video_download_timeout_option={raw!r}，将使用默认值 {RTSP_TIMEOUT_OPTION_DEFAULT}。"
+    )
+    return RTSP_TIMEOUT_OPTION_DEFAULT
+
+
 def resolve_download_timeout(cam_cfg, duration_seconds):
     """解析单次 ffmpeg 拉流超时（秒）。
 
@@ -277,61 +300,55 @@ def download_recording_by_rtsp(cam_cfg, start_dt, end_dt, save_path):
     )
 
     # -timeout / -stimeout 是 RTSP 解复用器的 socket 超时（微秒），不同 ffmpeg 版本
-    # 支持的参数名不同：新版为 -timeout，旧版为 -stimeout。先按新版尝试，若 ffmpeg
-    # 报 "Option timeout not found" 再自动换旧参数重试。
-    last_error = None
-    for timeout_option in ('-timeout', '-stimeout'):##图灵盒子必须使用-stimeout参数，需要手动改，这个判断不生效
-        # 命令格式与《私有RTSP回放协议说明.md》完全一致：
-        #   ffmpeg -nostdin -rtsp_transport tcp -timeout 5000000
-        #          -i "<RTSP_URL>" -t <时长秒> -c copy -an -y "<输出.mp4>"
-        # 以参数列表方式直接交给 ffmpeg（不经过 shell）：URL 中的 ? & = @ 天然
-        # 作为一个完整参数传递，Windows 下不会被 cmd.exe 二次解析，
-        # ffmpeg 路径与输出路径含空格/中文时也不会被误拆。
-        command = [
-            ffmpeg_path, '-nostdin',
-            '-rtsp_transport', 'tcp',
-            timeout_option, RTSP_SOCKET_TIMEOUT_MICROSECONDS,
-            '-i', rtsp_url,
-            '-t', f'{duration_seconds:g}',
-            '-c', 'copy',
-            '-an',
-            '-y', save_path,
-        ]
-        logger.debug(f"[RTSP] 执行命令: {format_command_for_log(command)}")
+    # 支持的参数名不同：新版为 -timeout，旧版/图灵盒子为 -stimeout，由相机配置
+    # video_download_timeout_option 决定，缺失时默认 -timeout，不再自动换参数重试。
+    timeout_option = resolve_rtsp_timeout_option(cam_cfg)
+    logger.debug(f"[RTSP] 使用超时参数: {timeout_option}")
 
-        try:
-            returncode, _stdout, stderr = run_command(command, timeout_seconds)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"ffmpeg 拉取 RTSP 回放流超时（>{timeout_seconds:g} 秒）"
-            ) from exc
+    # 命令格式与《私有RTSP回放协议说明.md》完全一致：
+    #   ffmpeg -nostdin -rtsp_transport tcp -timeout 5000000
+    #          -i "<RTSP_URL>" -t <时长秒> -c copy -an -y "<输出.mp4>"
+    # 以参数列表方式直接交给 ffmpeg（不经过 shell）：URL 中的 ? & = @ 天然
+    # 作为一个完整参数传递，Windows 下不会被 cmd.exe 二次解析，
+    # ffmpeg 路径与输出路径含空格/中文时也不会被误拆。
+    command = [
+        ffmpeg_path, '-nostdin',
+        '-rtsp_transport', 'tcp',
+        timeout_option, RTSP_SOCKET_TIMEOUT_MICROSECONDS,
+        '-i', rtsp_url,
+        '-t', f'{duration_seconds:g}',
+        '-c', 'copy',
+        '-an',
+        '-y', save_path,
+    ]
+    logger.debug(f"[RTSP] 执行命令: {format_command_for_log(command)}")
 
-        raw_stderr = stderr or ''
-        stderr = raw_stderr.strip()
-        if returncode == 0:
-            if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
-                logger.debug(
-                    f"[RTSP] 下载成功: {save_path}（{os.path.getsize(save_path)} 字节）"
-                )
-                return save_path
-            raise RuntimeError('ffmpeg 执行成功但输出文件为空。')
-
-        if 'not found' in stderr and timeout_option.lstrip('-') in stderr:
-            logger.debug(f"[RTSP] 当前 ffmpeg 不支持 {timeout_option}，改用另一超时参数重试。")
-            last_error = stderr
-            continue
-
-        summary = summarize_ffmpeg_output(raw_stderr)
-        hint = _no_recording_hint(cam_cfg, raw_stderr)
-        if hint:
-            logger.error(
-                f"[RTSP] 请求时间段内没有录像数据（url={rtsp_url}）{hint}"
-            )
+    try:
+        returncode, _stdout, stderr = run_command(command, timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"ffmpeg 拉取 RTSP 回放流失败（返回码 {returncode}）: {summary}{hint}"
-        )
+            f"ffmpeg 拉取 RTSP 回放流超时（>{timeout_seconds:g} 秒）"
+        ) from exc
 
-    raise RuntimeError(f"ffmpeg 不支持 RTSP 超时参数: {last_error}")
+    raw_stderr = stderr or ''
+    stderr = raw_stderr.strip()
+    if returncode == 0:
+        if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+            logger.debug(
+                f"[RTSP] 下载成功: {save_path}（{os.path.getsize(save_path)} 字节）"
+            )
+            return save_path
+        raise RuntimeError('ffmpeg 执行成功但输出文件为空。')
+
+    summary = summarize_ffmpeg_output(raw_stderr)
+    hint = _no_recording_hint(cam_cfg, raw_stderr)
+    if hint:
+        logger.error(
+            f"[RTSP] 请求时间段内没有录像数据（url={rtsp_url}）{hint}"
+        )
+    raise RuntimeError(
+        f"ffmpeg 拉取 RTSP 回放流失败（返回码 {returncode}）: {summary}{hint}"
+    )
 
 
 # =====================================================================
@@ -352,17 +369,18 @@ class VideoDownloader(threading.Thread):
     - 转码与 MinIO 上传在下载并发额度释放后进行，不占用下载并发额度。
     下载失败时持续重试，直到下载成功才释放该任务占用的线程资源；
     若设备持续不可用，后续任务会排队等待，视频证据任务不允许被放弃。
-    MinIO 不可用时自动暂存失败上传，待连接恢复后自动重试。
+    视频上传统一走独立单线程上传器（一次只上传一个视频），失败永久重试直到成功。
     """
 
     RETRY_BASE_DELAY = 5       # 重试基础延迟（秒）
     RETRY_MAX_DELAY = 60       # 重试最大延迟上限（秒）
     MAX_PENDING_TASKS = 500    # 待派发任务队列上限，防止告警洪峰时任务无界堆积
 
-    # 类级别：失败视频上传等待队列（供静态下载方法访问）
-    MAX_PENDING_VIDEO_UPLOADS = 200
-    _failed_video_uploads = collections.deque()
-    _failed_video_lock = threading.Lock()
+    # 视频上传队列：所有视频上传统一交给独立的单线程上传器顺序执行，
+    # 同一时刻只允许一个视频上传占用带宽，失败后永久重试直到成功（不丢弃）。
+    _video_upload_queue = queue.Queue()
+    _video_upload_seen = set()
+    _video_upload_seen_lock = threading.Lock()
 
     def __init__(self, config, minio_mgr, video_queue, cam_mgr=None):
         super().__init__(daemon=True, name="VideoDownloader")
@@ -372,9 +390,6 @@ class VideoDownloader(threading.Thread):
         self.cam_mgr = cam_mgr
         self._is_running = True
         self.videos_dir = resolve_runtime_path(self.config.get('videos_dir', 'videos'))
-
-        # 注册 MinIO 重连回调，用于重试失败的视频上传
-        self.minio_mgr.register_reconnect_callback(self._retry_failed_video_uploads)
 
         # 视频下载时长/延迟按相机配置（cameras.<name>）逐任务解析，
         # 在调度与派发时通过 resolve_video_download_durations() 读取。
@@ -392,10 +407,17 @@ class VideoDownloader(threading.Thread):
 
         self.currently_processing = set()
         self.pending_tasks = []
+        # 独立视频上传线程：单线程顺序上传，失败永久重试直到成功
+        self._upload_thread = threading.Thread(
+            target=self._upload_loop,
+            daemon=True,
+            name="VideoUploadWorker"
+        )
 
     def stop(self):
         self._is_running = False
         self.queue.put(None)
+        VideoDownloader._video_upload_queue.put(None)
         logger.info("正在关闭视频下载线程池，请稍候...")
         # 通知正在执行的重试任务立即退出，避免 shutdown(wait=True) 无限等待
         DOWNLOADER_SHUTDOWN_EVENT.set()
@@ -405,6 +427,7 @@ class VideoDownloader(threading.Thread):
     def run(self):
         """主循环，作为任务调度器，将到期任务派发给线程池。"""
         logger.info("视频下载调度器已启动。")
+        self._upload_thread.start()
         while self._is_running:
             try:
                 # 接收新任务
@@ -478,6 +501,8 @@ class VideoDownloader(threading.Thread):
             except Exception as e:
                 logger.error(f"视频调度线程主循环发生未知错误: {e}", exc_info=True)
                 time.sleep(5)
+        if self._upload_thread.is_alive():
+            self._upload_thread.join(timeout=5)
         logger.info("视频下载调度器已停止。")
 
     def _task_done_callback(self, future):
@@ -492,84 +517,77 @@ class VideoDownloader(threading.Thread):
             logger.debug(f"视频下载任务 {task_id} 已处理完毕。")
 
     @classmethod
-    def _add_failed_video_upload(cls, file_path, object_name, content_type='video/mp4'):
-        """将上传失败的视频文件加入待重试队列。同 object_name 去重。"""
+    def _enqueue_video_upload(cls, file_path, object_name, content_type='video/mp4'):
+        """将视频上传任务加入单线程上传队列。同 object_name 去重，不丢弃任何任务。"""
         upload_entry = {
             'file_path': file_path,
             'object_name': object_name,
             'content_type': content_type,
         }
-        with cls._failed_video_lock:
-            # 去重：同一 object_name 只保留一条
-            for existing in cls._failed_video_uploads:
-                if existing.get('object_name') == object_name:
-                    logger.debug(
-                        f"视频上传任务已在等待队列中，跳过重复添加: {object_name}"
-                    )
-                    return
-            if len(cls._failed_video_uploads) >= cls.MAX_PENDING_VIDEO_UPLOADS:
-                dropped = cls._failed_video_uploads.popleft()
-                logger.error(
-                    f"视频上传失败队列已满 ({cls.MAX_PENDING_VIDEO_UPLOADS})，"
-                    f"丢弃最旧: {dropped.get('object_name', 'unknown')}"
+        with cls._video_upload_seen_lock:
+            if object_name in cls._video_upload_seen:
+                logger.debug(
+                    f"视频上传任务已在等待队列中，跳过重复添加: {object_name}"
                 )
-            cls._failed_video_uploads.append(upload_entry)
-            logger.info(
-                f"视频上传失败已加入等待队列: {object_name}，"
-                f"当前待重试: {len(cls._failed_video_uploads)} 个。"
-            )
-
-    def _retry_failed_video_uploads(self):
-        """重连回调：重新尝试所有等待队列中的视频上传任务。"""
-        with VideoDownloader._failed_video_lock:
-            if not VideoDownloader._failed_video_uploads:
                 return
-            pending = list(VideoDownloader._failed_video_uploads)
-            VideoDownloader._failed_video_uploads.clear()
-
-        if not self.minio_mgr.is_available:
-            logger.warning(
-                f"视频重连回调被触发但 MinIO 仍不可用，"
-                f"{len(pending)} 个视频任务将保留在队列中。"
-            )
-            with VideoDownloader._failed_video_lock:
-                for upload in reversed(pending):
-                    VideoDownloader._failed_video_uploads.appendleft(upload)
-            return
-
-        logger.info(f"开始重试 {len(pending)} 个待处理的视频上传任务...")
-        success_count = 0
-        retry_failed = []
-
-        for upload in pending:
-            file_path = upload['file_path']
-            object_name = upload['object_name']
-            if not os.path.exists(file_path):
-                logger.warning(f"待上传视频文件已不存在，跳过: {file_path}")
-                continue
-
-            if self.minio_mgr.upload_file_chunked(
-                file_path, object_name, content_type=upload.get('content_type', 'video/mp4')
-            ):
-                success_count += 1
-                logger.info(f"视频重试上传成功: {object_name}")
-            else:
-                retry_failed.append(upload)
-                logger.warning(f"视频重试上传仍失败: {object_name}，将重新入队。")
-
-        # 重试仍失败的任务重新入队
-        if retry_failed:
-            with VideoDownloader._failed_video_lock:
-                for upload in reversed(retry_failed):
-                    VideoDownloader._failed_video_uploads.appendleft(upload)
-            logger.warning(
-                f"{len(retry_failed)} 个视频任务重试失败，已重新加入等待队列。"
-            )
-
+            cls._video_upload_seen.add(object_name)
+        cls._video_upload_queue.put(upload_entry)
         logger.info(
-            f"视频上传重试完成: 成功 {success_count}/{len(pending)}，"
-            f"仍失败 {len(retry_failed)}，当前队列剩余 {len(VideoDownloader._failed_video_uploads)} 个。"
+            f"视频上传任务已入队: {object_name}，"
+            f"当前排队待上传: {cls._video_upload_queue.qsize()} 个。"
         )
+
+    def _upload_loop(self):
+        """独立视频上传线程：单线程顺序上传，失败永久重试直到成功。"""
+        logger.info("视频上传线程已启动（单线程顺序上传，失败永久重试直到成功）。")
+        while self._is_running:
+            try:
+                upload = VideoDownloader._video_upload_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            if upload is None:
+                break
+
+            file_path = upload.get('file_path')
+            object_name = upload.get('object_name')
+            content_type = upload.get('content_type', 'video/mp4')
+            succeeded = False
+            try:
+                if not os.path.exists(file_path):
+                    logger.warning(f"待上传视频文件已不存在，跳过: {file_path}")
+                    succeeded = True
+                else:
+                    logger.info(f"开始上传视频（单线程顺序）: {object_name}")
+                    succeeded = self.minio_mgr.upload_file_chunked(
+                        file_path,
+                        object_name,
+                        content_type=content_type,
+                        stop_event=DOWNLOADER_SHUTDOWN_EVENT,
+                    )
+                    if succeeded:
+                        logger.info(f"视频上传成功: {object_name}")
+                    else:
+                        logger.warning(f"视频上传未完成（可能收到停止信号）: {object_name}")
+            except Exception as upload_exc:
+                logger.error(
+                    f"视频上传线程处理任务异常: {upload_exc}", exc_info=True
+                )
+            finally:
+                with VideoDownloader._video_upload_seen_lock:
+                    VideoDownloader._video_upload_seen.discard(object_name)
+
+            if (
+                not succeeded
+                and self._is_running
+                and not DOWNLOADER_SHUTDOWN_EVENT.is_set()
+                and os.path.exists(file_path)
+            ):
+                logger.warning(f"视频上传未成功，重新入队继续重试: {object_name}")
+                VideoDownloader._enqueue_video_upload(
+                    file_path, object_name, content_type=content_type
+                )
+
+        logger.info("视频上传线程已停止。")
 
     @staticmethod
     def _execute_download_task(task):
@@ -669,7 +687,7 @@ class VideoDownloader(threading.Thread):
 
     @staticmethod
     def _postprocess_downloaded_video(task, raw_video_path):
-        """转码并上传已下载的原始视频（在设备执行权释放后调用）。"""
+        """转码后把视频上传任务交给单线程上传器（不在此处直接上传，避免并发上传）。"""
         alarm_id = task['alarm_id']
         if not os.path.exists(raw_video_path) or os.path.getsize(raw_video_path) == 0:
             raise RuntimeError(f"下载的视频文件为空或不存在: {raw_video_path}")
@@ -684,31 +702,18 @@ class VideoDownloader(threading.Thread):
         except OSError:
             pass
 
-        # MinIO 上传（独立 try/except，异常不触发视频重下）
+        # 所有视频上传统一入队，由独立上传线程按顺序逐个上传
         try:
-            minio_mgr = task['minio_mgr']
-            if minio_mgr.is_available:
-                if not minio_mgr.upload_file_chunked(transcoded_path, task['minio_object_name']):
-                    logger.warning(
-                        f"[Worker-{alarm_id}] MinIO 上传失败，任务已入队等待重试。"
-                    )
-                    VideoDownloader._add_failed_video_upload(
-                        transcoded_path, task['minio_object_name']
-                    )
-            else:
-                logger.warning(
-                    f"[Worker-{alarm_id}] MinIO 不可用，视频上传任务已入队等待重试。"
-                )
-                VideoDownloader._add_failed_video_upload(
-                    transcoded_path, task['minio_object_name']
-                )
-        except Exception as minio_exc:
-            logger.warning(
-                f"[Worker-{alarm_id}] MinIO 上传异常（不影响下载结果）: {minio_exc}，"
-                f"任务已入队等待重试。"
-            )
-            VideoDownloader._add_failed_video_upload(
+            VideoDownloader._enqueue_video_upload(
                 transcoded_path, task['minio_object_name']
+            )
+            logger.info(
+                f"[Worker-{alarm_id}] 视频已加入单线程上传队列: "
+                f"{task['minio_object_name']}"
+            )
+        except Exception as enqueue_exc:
+            logger.error(
+                f"[Worker-{alarm_id}] 视频上传任务入队失败: {enqueue_exc}"
             )
 
     @staticmethod

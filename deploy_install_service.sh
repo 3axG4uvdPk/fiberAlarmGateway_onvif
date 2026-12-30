@@ -12,7 +12,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SERVICE_NAME="fiber-alarm-gateway"
-USER_NAME="linaro"
+USER_NAME="Tronlong"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 echo "脚本所在目录: ${SCRIPT_DIR}"
@@ -35,7 +35,7 @@ if [ ! -d "${SCRIPT_DIR}/config" ]; then
 fi
 
 # 检查 ffmpeg / ffprobe 路径
-FFMPEG_DIR="/opt/sophon/sophon-ffmpeg-latest/bin"
+FFMPEG_DIR="/opt/ffmpeg/bin"
 FFMPEG_BIN="${FFMPEG_DIR}/ffmpeg"
 FFPROBE_BIN="${FFMPEG_DIR}/ffprobe"
 if [ -f "$FFMPEG_BIN" ] && [ -f "$FFPROBE_BIN" ]; then

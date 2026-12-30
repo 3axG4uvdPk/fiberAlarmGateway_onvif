@@ -49,6 +49,7 @@
     "secret_key": "minioadmin",
     "bucket_name": "hhkj",
     "path_prefix": "gxjc/test",
+    "connect_timeout": 60,
     "secure": false
   },
   "snapshots_dir": "/data/media/snapshots",
@@ -67,6 +68,7 @@
       "download_delay_seconds": 40,
       "video_download_before_seconds": 15,
       "video_download_after_seconds": 15,
+      "video_download_timeout_option": "-stimeout",
       "fixed_camera": {
         "enabled": true,
         "ip": "172.16.61.13",

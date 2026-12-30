@@ -10,6 +10,8 @@ import logging
 import queue
 import pika
 
+from core.alarm_utils import sanitize_alarm_for_log
+
 logger = logging.getLogger("alarm_app.messaging.alarm_receiver")
 
 
@@ -109,10 +111,12 @@ class AlarmReceiver(threading.Thread):
             if not isinstance(alarm, dict):
                 logger.error(f"收到的报警消息不是 JSON 对象，已忽略: {alarm!r}")
                 return
-            # 日志原样输出上游消息（含完整 base64 image），便于严格按协议核对。
-            # 注意：此时尚未添加任何内部字段，打印内容与 MQ 中的报文完全一致。
+            # 日志输出上游消息，便于严格按协议核对；image 字段仅保留前 10 个字符，
+            # 其余字段与内容保持原样（仅影响日志副本，不影响后续处理与原始 alarm）。
+            # 注意：此时尚未添加任何内部字段，打印内容与 MQ 中的报文一致。
             logger.debug(
-                f"--- 从RabbitMQ接收到新消息 ---{json.dumps(alarm, ensure_ascii=False)}"
+                f"--- 从RabbitMQ接收到新消息 ---"
+                f"{json.dumps(sanitize_alarm_for_log(alarm), ensure_ascii=False)}"
             )
             alarm_id = alarm.get('alarm_id')
             is_end_alarm = bool(alarm.get('end_time'))

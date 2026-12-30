@@ -28,7 +28,7 @@ class SystemStatus:
             else:
                 self._fiber_status = -1
             self._last_status_update_time = time.time()
-            logger.debug(f"应变光纤状态已更新为: {self._fiber_status} (原始状态: '{state_str}')")
+            # logger.debug(f"应变光纤状态已更新为: {self._fiber_status} (原始状态: '{state_str}')")
 
     def update_lidar_status(self, state_str):
         """兼容激光雷达状态命名，内部沿用同一份状态值。"""

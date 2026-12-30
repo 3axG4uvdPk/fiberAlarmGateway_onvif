@@ -20,6 +20,7 @@ from datetime import datetime
 logger = logging.getLogger("alarm_app.upload")
 
 from core.ffmpeg_utils import resolve_ffmpeg_path, no_window_kwargs
+from core.alarm_utils import truncate_image_in_json_text
 
 class UploadWorker(threading.Thread):
     """异步上传线程：将 MQ 转发和 MinIO 上传解耦。"""
@@ -115,7 +116,7 @@ class UploadWorker(threading.Thread):
         try:
             logger.debug(f"[MQ发送] 目标交换机: {self.rabbit_out_cfg['exchange_out']}, "
                         f"routing_key: {self.rabbit_out_cfg.get('routing_key', '')}")
-            logger.debug(f"[MQ发送] 消息内容: {msg_body}")
+            logger.debug(f"[MQ发送] 消息内容: {truncate_image_in_json_text(msg_body)}")
             params = pika.URLParameters(self.rabbit_out_cfg['url'])
             conn = pika.BlockingConnection(params)
             ch = conn.channel()

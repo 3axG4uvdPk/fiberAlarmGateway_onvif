@@ -24,6 +24,7 @@ from datetime import datetime
 logger = logging.getLogger("alarm_app.processing")
 
 from core.config import resolve_runtime_path
+from core.alarm_utils import truncate_image_in_json_text
 from core.ffmpeg_utils import (
     resolve_ffmpeg_path,
     resolve_ffprobe_path,
@@ -548,7 +549,7 @@ class ProcessingWorker(threading.Thread):
                     f"[MQ发送] 目标交换机: {self.rabbit_out_cfg['exchange_out']}, "
                     f"routing_key: {self.rabbit_out_cfg.get('routing_key', '')}"
                 )
-                logger.info(f"[MQ发送] 消息内容: {msg_body}")
+                logger.info(f"[MQ发送] 消息内容: {truncate_image_in_json_text(msg_body)}")
                 params = pika.URLParameters(self.rabbit_out_cfg['url'])
                 conn = pika.BlockingConnection(params)
                 ch = conn.channel()

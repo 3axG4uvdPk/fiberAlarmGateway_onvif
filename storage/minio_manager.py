@@ -16,9 +16,20 @@ logger = logging.getLogger("alarm_app.minio")
 
 
 class MinioManager:
-    # 连接阶段使用的短超时（秒）。MinIO SDK 默认连接超时为 300 秒且重试 5 次，
-    # 当目标主机不可达时单次尝试就会阻塞数分钟，会拖死启动流程与上传线程。
-    DEFAULT_CONNECT_TIMEOUT = 5
+    # socket 超时（秒）。注意 urllib3 在"发送请求体"阶段使用的也是该值
+    # （connectionpool.py 在每次请求前把 conn.timeout 设为 connect timeout，
+    # 随后 request() 调用 sock.settimeout），read timeout 只作用于发送完成后的等响应阶段。
+    # 因此该值过小会导致上传大分片时只要一次写入阻塞超过该时长就抛出
+    # ProtocolError('Connection aborted.', TimeoutError('timed out'))。
+    # 现场上行链路存在丢包时 TCP 重传退避很容易超过 5 秒，故默认放宽到 60 秒
+    # （可由配置项 minio.connect_timeout 覆盖）；
+    # 目标主机不可达时单次尝试最多阻塞 60 秒 × 2 次，不会像 SDK 默认 300 秒那样拖死线程。
+    DEFAULT_CONNECT_TIMEOUT = 60
+    # 发送完请求体后等待响应的超时（秒），由配置项 minio.read_timeout 控制。
+    DEFAULT_READ_TIMEOUT = 300
+    # 分片大小。S3 规定分片不能小于 5MiB，单个文件不超过 5MiB 时 SDK 自动改为单次
+    # 整体 PUT；现场视频一般不超过 30MB，5MiB 分片（最多 6 片）是合适的粒度。
+    PART_SIZE = 5 * 1024 * 1024
     # 单次连接尝试的 urllib3 重试次数，失败后由后台重连线程按固定间隔再试
     CONNECT_RETRIES = 1
 
@@ -34,6 +45,10 @@ class MinioManager:
         # 连接尝试互斥锁：同一时刻只允许一个线程真正发起网络连接，
         # 其余线程立即返回，避免网络异常时多个线程排队阻塞。
         self._connect_lock = threading.Lock()
+        # 上传互斥锁：同一时刻只允许一个上传任务占用带宽（可重入，供内部 try_connect 使用）。
+        # 避免多路视频并发上传互相挤占带宽，也避免某个上传失败时清理连接池
+        # 把其它线程正在进行的上传连接一并断开。
+        self._upload_lock = threading.RLock()
 
         # 重连回调列表：MinIO 恢复连接后通知所有注册的回调
         self._reconnect_callbacks = []
@@ -90,10 +105,13 @@ class MinioManager:
             self.client = None
             self._release_http_client()
 
-    def _create_http_client(self, read_timeout):
-        """创建带短连接超时的 HTTP 连接池，避免目标主机不可达时长时间阻塞。"""
+    def _create_http_client(self):
+        """创建带超时配置的 HTTP 连接池，避免目标主机不可达时长时间阻塞。"""
         connect_timeout = self.config.get(
             'connect_timeout', self.DEFAULT_CONNECT_TIMEOUT
+        )
+        read_timeout = self.config.get(
+            'read_timeout', self.DEFAULT_READ_TIMEOUT
         )
         return urllib3.PoolManager(
             timeout=urllib3.Timeout(connect=connect_timeout, read=read_timeout),
@@ -105,26 +123,36 @@ class MinioManager:
             ),
         )
 
-    def try_connect(self, timeout_seconds=300):
+    def try_connect(self):
         """尝试连接到 MinIO 并验证 bucket。连接成功时触发所有注册的重连回调。
 
-        Args:
-            timeout_seconds: 读取超时时间（秒），默认300秒。大文件上传需要更长超时。
-                            连接超时由配置项 minio.connect_timeout 控制，默认 5 秒。
+        超时由配置项控制：minio.connect_timeout（默认 60 秒）同时作用于 TCP 连接和
+        请求体发送阶段，minio.read_timeout（默认 300 秒）作用于等待响应阶段。
 
         说明：
-            - 仅允许一个线程真正发起连接尝试；其它线程立即返回 False，
-              由后台重连线程在连接恢复后通过回调重试任务。
+            - 仅允许一个上传/连接操作独占，避免在上传进行中清理连接池
+              （PoolManager.clear()）把正在传输的连接打断。
+            - 上传线程自身持锁重入调用本方法，可正常重连；
+              后台重连线程若发现上传正在进行则跳过本轮，由上传线程自行重连。
             - 回调在锁外触发，避免回调内再次调用 try_connect 导致死锁。
         """
         if self.is_available:
             return True
 
-        if not self._connect_lock.acquire(blocking=False):
-            logger.debug("已有线程正在连接 MinIO，跳过本次尝试。")
+        if not self._upload_lock.acquire(blocking=False):
+            logger.debug("有上传任务正在进行，跳过本次连接尝试，避免中断正在进行的上传。")
             return False
 
+        connect_lock_acquired = False
         try:
+            if not self._connect_lock.acquire(blocking=False):
+                logger.debug("已有线程正在连接 MinIO，跳过本次尝试。")
+                return False
+            connect_lock_acquired = True
+
+            if self.is_available:
+                return True
+
             with self.lock:
                 if self.is_available:
                     return True
@@ -135,7 +163,7 @@ class MinioManager:
             logger.info("正在尝试连接到 MinIO...")
             http_client = None
             try:
-                http_client = self._create_http_client(timeout_seconds)
+                http_client = self._create_http_client()
                 client = Minio(
                     endpoint=self.config['endpoint'],
                     access_key=self.config['access_key'],
@@ -168,7 +196,9 @@ class MinioManager:
                 self.base_url = f"http://{self.config['endpoint']}/{bucket_name}"
                 self.is_available = True
         finally:
-            self._connect_lock.release()
+            if connect_lock_acquired:
+                self._connect_lock.release()
+            self._upload_lock.release()
 
         logger.info(f"成功连接到 MinIO，并确认存储桶 '{bucket_name}' 存在。")
         logger.info("MinIO 连接已恢复，将重试所有待处理的上传任务...")
@@ -196,45 +226,51 @@ class MinioManager:
 
     def upload_image_data(self, object_name, image_data):
         """将内存中的图片二进制数据上传到 MinIO。"""
-        if not self.is_available:
-            logger.warning("上传时发现 MinIO 未连接，尝试立即重连...")
-            if not self.try_connect():
+        with self._upload_lock:
+            if not self.is_available:
+                logger.warning("上传时发现 MinIO 未连接，尝试立即重连...")
+                if not self.try_connect():
+                    return False
+
+            client = self.client
+            if client is None:
+                self._mark_unavailable()
                 return False
 
-        try:
-            image_stream = io.BytesIO(image_data)
-            image_size = len(image_data)
-            result = self.client.put_object(
-                bucket_name=self.bucket_name,
-                object_name=object_name,
-                data=image_stream,
-                length=image_size,
-                content_type='image/jpeg'
-            )
-            logger.debug(f"成功上传到 MinIO: {result.object_name}")
-            return True
-        except Exception as exc:
-            logger.error(f"上传到 MinIO 时发生错误: {exc}。将MinIO状态标记为不可用。")
-            self._mark_unavailable()
-            return False
+            try:
+                image_stream = io.BytesIO(image_data)
+                image_size = len(image_data)
+                result = client.put_object(
+                    bucket_name=self.bucket_name,
+                    object_name=object_name,
+                    data=image_stream,
+                    length=image_size,
+                    content_type='image/jpeg'
+                )
+                logger.debug(f"成功上传到 MinIO: {result.object_name}")
+                return True
+            except Exception as exc:
+                logger.error(f"上传到 MinIO 时发生错误: {exc}。将MinIO状态标记为不可用。")
+                self._mark_unavailable()
+                return False
 
-    def upload_file_chunked(self, file_path, object_name, content_type='video/mp4', max_retries=5):
+    def upload_file_chunked(self, file_path, object_name, content_type='video/mp4',
+                            max_retries=None, stop_event=None):
         """使用 fput_object 将文件上传到 MinIO。
+
+        上传任务全局串行执行（同一时刻仅一个上传占用带宽），失败后永久重试，
+        直到上传成功或收到停止信号，绝不因重试次数用尽而丢弃文件。
 
         Args:
             file_path: 本地文件路径
             object_name: MinIO 对象名称
             content_type: 内容类型
-            max_retries: 最大重试次数，默认5次
+            max_retries: 最大重试次数；None（默认）表示无限重试直到成功。
+            stop_event: 可选的 threading.Event，置位时中断重试并返回 False。
 
         Returns:
-            True 上传成功，False 上传失败
+            True 上传成功，False 本地文件不存在/为空或收到停止信号
         """
-        if not self.is_available:
-            logger.warning("上传时发现 MinIO 未连接，尝试立即重连...")
-            if not self.try_connect():
-                return False
-
         # 校验文件存在并获取大小
         try:
             file_size = os.path.getsize(file_path)
@@ -247,50 +283,74 @@ class MinioManager:
             return False
 
         backoff = 2  # 初始退避秒数
+        max_backoff = 30  # 退避上限秒数
+        attempt = 0
 
-        for attempt in range(max_retries + 1):
-            try:
-                if attempt > 0:
-                    logger.info(
-                        f"第 {attempt} 次重试上传（{file_path}），"
-                        f"退避 {backoff} 秒..."
-                    )
-                    time.sleep(backoff)
-                    backoff = min(backoff * 2, 10)
-                    self._mark_unavailable()
-                    if not self.try_connect():
-                        logger.error("重试时无法重新连接 MinIO")
-                        continue
-
-                result = self.client.fput_object(
-                    bucket_name=self.bucket_name,
-                    object_name=object_name,
-                    file_path=file_path,
-                    content_type=content_type,
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                logger.info(f"收到停止信号，中断上传重试: {file_path}")
+                return False
+            if max_retries is not None and attempt > max_retries:
+                logger.error(
+                    f"上传到 MinIO 失败（已达到配置的最大重试次数 {max_retries}）: {file_path}"
                 )
+                self._mark_unavailable()
+                return False
+
+            attempt += 1
+            if attempt > 1:
+                logger.info(f"第 {attempt} 次尝试上传（{file_path}）...")
+            else:
                 logger.info(
-                    f"成功上传到 MinIO: {result.object_name} "
-                    f"(大小 {file_size} 字节)"
+                    f"开始上传文件到 MinIO: {object_name} "
+                    f"(大小 {file_size} 字节, 分片 {self.PART_SIZE // (1024 * 1024)}MiB, 串行上传)"
                 )
-                return True
 
-            except Exception as exc:
-                error_msg = str(exc)
-
-                if attempt < max_retries:
-                    logger.warning(
-                        f"上传到 MinIO 失败（第 {attempt + 1}/{max_retries + 1} 次尝试）: "
-                        f"{error_msg}，将在 {backoff} 秒后重试..."
-                    )
-                else:
-                    logger.error(
-                        f"上传到 MinIO 时发生错误（已重试 {max_retries} 次）: {error_msg}。"
-                        f"将MinIO状态标记为不可用。"
-                    )
+            with self._upload_lock:
+                try:
+                    if not os.path.exists(file_path):
+                        logger.error(f"待上传文件已不存在: {file_path}")
+                        return False
+                    if not self.is_available:
+                        logger.warning("上传时发现 MinIO 未连接，尝试立即重连...")
+                    if self.try_connect():
+                        client = self.client
+                        if client is None:
+                            raise RuntimeError("MinIO 客户端未就绪")
+                        result = client.fput_object(
+                            bucket_name=self.bucket_name,
+                            object_name=object_name,
+                            file_path=file_path,
+                            content_type=content_type,
+                            part_size=self.PART_SIZE,
+                            # SDK 默认 3 个分片并发上传，多条连接同时抢占窄上行链路
+                            # 更容易触发发送阻塞超时；现场改为分片串行上传。
+                            num_parallel_uploads=1,
+                        )
+                        logger.info(f"成功上传到 MinIO: {result.object_name} (大小 {file_size} 字节)")
+                        return True
+                    error_msg = "无法连接到 MinIO"
+                except Exception as exc:
+                    error_msg = str(exc)
+                    if max_retries is not None and attempt > max_retries:
+                        logger.error(
+                            f"上传到 MinIO 时发生错误（已重试 {max_retries} 次）: "
+                            f"{error_msg}。将MinIO状态标记为不可用。"
+                        )
                     self._mark_unavailable()
-                    return False
 
-        return False
+            # 失败后释放上传锁再等待，避免阻塞其它上传任务；随后永久重试
+            logger.warning(
+                f"上传到 MinIO 失败（第 {attempt} 次尝试）: {error_msg}，"
+                f"将在 {backoff} 秒后继续重试..."
+            )
+            if stop_event is not None:
+                if stop_event.wait(backoff):
+                    logger.info(f"收到停止信号，中断上传重试: {file_path}")
+                    return False
+            else:
+                time.sleep(backoff)
+            backoff = min(backoff * 2, max_backoff)
 
     def get_object_url(self, object_name):
         """获取 MinIO 对象的完整 URL。MinIO 不可用时仍返回构造的 URL 但记录警告。"""

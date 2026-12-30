@@ -45,6 +45,9 @@ DEFAULT_CAMERA_CONFIG = {
     "channel": 1,       # RTSP 回放通道号（大华/海康使用，1 起）
     "stream_type": 1,   # 码流编号：1=主码流，2=子码流，3=第三码流
     "rtsp_port": 554,   # 私有 RTSP 回放端口
+    # RTSP socket 超时参数名：新版 ffmpeg 用 "-timeout"，旧版/图灵盒子用 "-stimeout"；
+    # 缺失或非法时默认 "-timeout"
+    "video_download_timeout_option": "-timeout",
 }
 
 # 定焦相机默认配置（挂在每个云台相机配置的 fixed_camera 下）

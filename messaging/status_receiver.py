@@ -104,7 +104,6 @@ class StatusReceiver(threading.Thread):
             state_str = state_data.get("state")
             if state_str:
                 self.system_status.update_lidar_status(state_str)
-                self.heartbeat_worker.send_heartbeat_now()
             else:
                 logger.warning(f"收到的状态信息中缺少 'state' 字段")
         except json.JSONDecodeError:
@@ -193,7 +192,6 @@ class SolarReceiver(threading.Thread):
             battery_status = data.get("battery_status")
             if battery_val is not None:
                 self.system_status.update_battery_status(battery_val, battery_status)
-                self.heartbeat_worker.send_heartbeat_now()
             else:
                 logger.warning(f"收到的电池信息中缺少 'battery_percentage' 字段")
         except json.JSONDecodeError:
